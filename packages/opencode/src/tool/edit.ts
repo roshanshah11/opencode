@@ -679,6 +679,69 @@ export function trimDiff(diff: string): string {
   return trimmedLines.join("\n")
 }
 
+const CLOSEST_MATCH_MIN_SCORE = 0.5
+const CLOSEST_MATCH_MAX_LINES = 20
+const CLOSEST_MATCH_SCAN_LIMIT = 20_000
+const OCCURRENCE_LINES_LIMIT = 10
+
+function bigrams(text: string): Set<string> {
+  const result = new Set<string>()
+  for (let i = 0; i < text.length - 1; i++) result.add(text.slice(i, i + 2))
+  return result
+}
+
+function lineSimilarity(a: string, b: string): number {
+  const x = a.trim()
+  const y = b.trim()
+  if (x === y) return 1
+  if (x.length < 2 || y.length < 2) return 0
+  const gx = bigrams(x)
+  const gy = bigrams(y)
+  let shared = 0
+  for (const gram of gx) if (gy.has(gram)) shared++
+  return (2 * shared) / (gx.size + gy.size)
+}
+
+/**
+ * Finds the region of `content` most similar to `find` so a failed edit can
+ * point the model at the likely intended target instead of forcing a blind
+ * re-read of the whole file.
+ */
+export function closestMatch(
+  content: string,
+  find: string,
+): { line: number; snippet: string; score: number } | undefined {
+  const contentLines = content.split("\n")
+  if (contentLines.length > CLOSEST_MATCH_SCAN_LIMIT) return undefined
+  const findLines = find.split("\n")
+  if (findLines[findLines.length - 1] === "") findLines.pop()
+  if (findLines.length === 0) return undefined
+  let best: { line: number; snippet: string; score: number } | undefined
+  for (let i = 0; i <= contentLines.length - findLines.length; i++) {
+    let total = 0
+    for (let j = 0; j < findLines.length; j++) total += lineSimilarity(contentLines[i + j], findLines[j])
+    const score = total / findLines.length
+    if (score >= CLOSEST_MATCH_MIN_SCORE && (!best || score > best.score)) {
+      best = {
+        line: i + 1,
+        snippet: contentLines.slice(i, i + Math.min(findLines.length, CLOSEST_MATCH_MAX_LINES)).join("\n"),
+        score,
+      }
+    }
+  }
+  return best
+}
+
+function occurrenceLines(content: string, search: string): number[] {
+  const lines: number[] = []
+  let index = content.indexOf(search)
+  while (index !== -1 && lines.length < OCCURRENCE_LINES_LIMIT) {
+    lines.push(content.slice(0, index).split("\n").length)
+    index = content.indexOf(search, index + search.length)
+  }
+  return lines
+}
+
 export function replace(content: string, oldString: string, newString: string, replaceAll = false): string {
   if (oldString === newString) {
     throw new Error("No changes to apply: oldString and newString are identical.")
@@ -690,6 +753,7 @@ export function replace(content: string, oldString: string, newString: string, r
   }
 
   let notFound = true
+  let multiple: number[] | undefined
 
   for (const replacer of [
     SimpleReplacer,
@@ -715,17 +779,27 @@ export function replace(content: string, oldString: string, newString: string, r
         return content.replaceAll(search, newString)
       }
       const lastIndex = content.lastIndexOf(search)
-      if (index !== lastIndex) continue
+      if (index !== lastIndex) {
+        multiple ??= occurrenceLines(content, search)
+        continue
+      }
       return content.substring(0, index) + newString + content.substring(index + search.length)
     }
   }
 
   if (notFound) {
+    const closest = closestMatch(content, oldString)
     throw new Error(
-      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings.",
+      "Could not find oldString in the file. It must match exactly, including whitespace, indentation, and line endings." +
+        (closest
+          ? `\n\nClosest match starts at line ${closest.line}:\n${closest.snippet}\n\nCompare this against your oldString — the difference is likely whitespace, indentation, or a small text change. Retry with the exact text from the file.`
+          : ""),
     )
   }
-  throw new Error("Found multiple matches for oldString. Provide more surrounding context to make the match unique.")
+  throw new Error(
+    "Found multiple matches for oldString. Provide more surrounding context to make the match unique." +
+      (multiple?.length ? ` Matches start at lines: ${multiple.join(", ")}.` : ""),
+  )
 }
 
 function isDisproportionateMatch(search: string, oldString: string) {

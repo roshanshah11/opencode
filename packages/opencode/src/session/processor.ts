@@ -25,8 +25,8 @@ import { isRecord } from "@/util/record"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
+import { DoomLoop } from "./doom-loop"
 
-const DOOM_LOOP_THRESHOLD = 3
 export type Result = "compact" | "stop" | "continue"
 
 export interface Handle {
@@ -351,18 +351,16 @@ const layer = Layer.effect(
             const parts = yield* MessageV2.parts(ctx.assistantMessage.id).pipe(
               Effect.provideService(Database.Service, database),
             )
-            const recentParts = parts.slice(-DOOM_LOOP_THRESHOLD)
-
-            if (
-              recentParts.length !== DOOM_LOOP_THRESHOLD ||
-              !recentParts.every(
-                (part) =>
-                  part.type === "tool" &&
-                  part.tool === value.name &&
-                  part.state.status !== "pending" &&
-                  JSON.stringify(part.state.input) === JSON.stringify(input),
-              )
-            ) {
+            // Only the trailing run of tool parts counts: text/reasoning between
+            // calls means the model is still making visible progress.
+            const signatures: string[] = []
+            for (let i = parts.length - 1; i >= 0; i--) {
+              const part = parts[i]
+              if (part.type !== "tool") break
+              if (part.state.status === "pending") continue
+              signatures.unshift(DoomLoop.signature(part.tool, part.state.input))
+            }
+            if (!DoomLoop.detectDoomLoop(signatures)) {
               return
             }
 
